@@ -37,7 +37,7 @@ class MuteStateManagerTest {
         muteStateManager = MuteStateManager(context, preferencesManager)
         
         // Ensure starting from a clean slate
-        muteStateManager.clearAllTriggers()
+        context.getSharedPreferences("mute_state", Context.MODE_PRIVATE).edit().clear().commit()
         audioManager.ringerMode = AudioManager.RINGER_MODE_NORMAL
     }
 
@@ -52,7 +52,7 @@ class MuteStateManagerTest {
     }
 
     @Test
-    fun `attemptMute ignores subsequent triggers but records them`() = runTest {
+    fun `attemptMute records overlap and preserves a stricter manual ringer`() = runTest {
         muteStateManager.attemptMute("Geofence_1")
         
         // Let's manually change the ringer to something else
@@ -63,9 +63,8 @@ class MuteStateManagerTest {
 
         assertFalse(isFirst)
         assertTrue(muteStateManager.isAppMuted())
-        // Should not have touched our manual override because it's not the first trigger
-        // Wait, MuteStateManager does apply the ringerModeToApply even on subsequent triggers
-        assertEquals(AudioManager.RINGER_MODE_VIBRATE, audioManager.ringerMode)
+        // A new rule must not loosen an already silent ringer.
+        assertEquals(AudioManager.RINGER_MODE_SILENT, audioManager.ringerMode)
     }
 
     @Test
@@ -94,5 +93,32 @@ class MuteStateManagerTest {
         assertFalse(restored)
         assertTrue(muteStateManager.isAppMuted())
         assertEquals(AudioManager.RINGER_MODE_VIBRATE, audioManager.ringerMode)
+    }
+
+    @Test
+    fun `manual unmute preserves occupancy but fresh entry mutes again`() = runTest {
+        muteStateManager.attemptMute("GEOFENCE_1")
+        audioManager.ringerMode = AudioManager.RINGER_MODE_NORMAL
+        muteStateManager.observeManualChange()
+        assertTrue(muteStateManager.isAppMuted())
+
+        muteStateManager.attemptMute("GEOFENCE_1")
+        assertEquals(AudioManager.RINGER_MODE_NORMAL, audioManager.ringerMode)
+
+        muteStateManager.attemptRestore("GEOFENCE_1")
+        assertFalse(muteStateManager.isAppMuted())
+        muteStateManager.attemptMute("GEOFENCE_1")
+        assertEquals(AudioManager.RINGER_MODE_VIBRATE, audioManager.ringerMode)
+    }
+
+    @Test
+    fun `media only does not change normal ringer and restores media`() = runTest {
+        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, 5, 0)
+        val baseline = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+        muteStateManager.attemptMute("SCHEDULE_1", SoundProfile(null, true, null))
+        assertEquals(AudioManager.RINGER_MODE_NORMAL, audioManager.ringerMode)
+        assertEquals(0, audioManager.getStreamVolume(AudioManager.STREAM_MUSIC))
+        muteStateManager.attemptRestore("SCHEDULE_1")
+        assertEquals(baseline, audioManager.getStreamVolume(AudioManager.STREAM_MUSIC))
     }
 }

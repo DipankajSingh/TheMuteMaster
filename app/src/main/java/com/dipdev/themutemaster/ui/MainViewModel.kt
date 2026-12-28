@@ -1,11 +1,18 @@
 package com.dipdev.themutemaster.ui
 
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.dipdev.themutemaster.data.local.OnboardingManager
 import com.dipdev.themutemaster.ui.navigation.AppRoute
 import com.dipdev.themutemaster.utils.CrashReporter
+import com.dipdev.themutemaster.data.GeofenceManager
+import com.dipdev.themutemaster.data.local.GeofenceDao
+import com.dipdev.themutemaster.utils.GeofenceRecovery
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -19,7 +26,10 @@ import javax.inject.Inject
 @HiltViewModel
 class MainViewModel @Inject constructor(
     private val onboardingManager: OnboardingManager,
-    private val crashReporter: CrashReporter
+    private val crashReporter: CrashReporter,
+    @ApplicationContext private val context: Context,
+    private val geofenceDao: GeofenceDao,
+    private val geofenceManager: GeofenceManager
 ) : ViewModel() {
 
         private val _isLoading = MutableStateFlow(true)
@@ -60,6 +70,11 @@ class MainViewModel @Inject constructor(
                 }.filterNotNull().first().let { route ->
                     _startDestination.value = route
                     _isLoading.value = false
+                    if (route == AppRoute.MAIN_APP_CONTAINER) {
+                        withContext(Dispatchers.IO) {
+                            GeofenceRecovery.refresh(context, geofenceDao, geofenceManager, "app_open")
+                        }
+                    }
                 }
             }
         }

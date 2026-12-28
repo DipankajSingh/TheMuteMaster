@@ -2,14 +2,15 @@ package com.dipdev.themutemaster.data.local
 
 import android.content.Context
 import android.media.AudioManager
-import android.util.Log
+import com.dipdev.themutemaster.utils.MuteDiagnostics
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import org.json.JSONArray
+import org.json.JSONObject
 import javax.inject.Inject
 import javax.inject.Singleton
-import com.dipdev.themutemaster.data.local.PreferencesManager
 
 @Singleton
 class MuteStateManager @Inject constructor(
@@ -18,125 +19,163 @@ class MuteStateManager @Inject constructor(
 ) {
     private val prefs = context.getSharedPreferences("mute_state", Context.MODE_PRIVATE)
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-
-    companion object {
-        private const val KEY_ACTIVE_TRIGGERS = "active_triggers"
-        private const val KEY_ORIGINAL_RINGER = "original_ringer_mode"
-        private const val KEY_ORIGINAL_MEDIA_VOLUME = "original_media_volume"
-    }
-
     private val mutex = Mutex()
 
-    /**
-     * Called on trigger ENTER.
-     * Returns TRUE if this was the first trigger (we took control).
-     * The trigger is ALWAYS registered so that attemptRestore works correctly.
-     */
+    private data class Rule(val ringer: Int?, val media: Int?)
+    private data class State(
+        val rules: Map<String, Rule>,
+        val ringer: MuteSessionPolicy.ChannelState,
+        val media: MuteSessionPolicy.ChannelState
+    )
+
+    /** Register eligibility independently from whether the user or app owns audio. */
     suspend fun attemptMute(triggerId: String, profile: SoundProfile? = null): Boolean = mutex.withLock {
-        val triggers = getActiveTriggers().toMutableSet()
-        val isFirstTrigger = triggers.isEmpty()
-
-        // Determine the profile to apply
-        val ringerModeToApply = profile?.ringerMode ?: AudioManager.RINGER_MODE_VIBRATE
-        val muteMedia = profile?.muteMedia ?: preferencesManager.muteMediaVolumeFlow.first()
-        val customMediaVol = profile?.customMediaVolumePercent
-
-        if (isFirstTrigger) {
-            val currentRinger = audioManager.ringerMode
-
-            // Save original states BEFORE we change anything
-            val currentMediaVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-            prefs.edit()
-                .putInt(KEY_ORIGINAL_RINGER, currentRinger)
-                .putInt(KEY_ORIGINAL_MEDIA_VOLUME, currentMediaVol)
-                .apply()
-
-            // Only change ringer if the phone isn't already silent/vibrate
-            if (currentRinger == AudioManager.RINGER_MODE_NORMAL) {
-                audioManager.ringerMode = ringerModeToApply
-            }
-        } else {
-            // Additional trigger — still apply if a more restrictive mode is needed
-            audioManager.ringerMode = ringerModeToApply
-        }
-
-        // Apply media settings
-        if (muteMedia) {
-            try {
-                audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0)
-            } catch (e: Exception) {
-                Log.e("MuteMaster", "Failed adjustStreamVolume: ${e.message}")
-            }
-            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
-            Log.d("MuteMaster", "Media volume muted.")
-        } else if (customMediaVol != null) {
-            val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-            val targetVol = (maxVol * (customMediaVol / 100f)).toInt()
-            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
-            Log.d("MuteMaster", "Media volume set to custom level: $targetVol")
-        }
-
-        if (!triggers.contains(triggerId)) {
-            triggers.add(triggerId)
-            setActiveTriggers(triggers)
-            Log.d("MuteMaster", "Added trigger $triggerId. Active triggers: $triggers")
-        }
-
-        return isFirstTrigger
+        val old = loadState()
+        val first = old.rules.isEmpty()
+        val muteMedia = if (profile == null) preferencesManager.muteMediaVolumeFlow.first() else profile.muteMedia
+        val maxVolume = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        val media = if (muteMedia) 0 else profile?.customMediaVolumePercent?.coerceIn(0, 100)
+            ?.let { (maxVolume * (it / 100f)).toInt() }
+        val ringer = if (profile == null) AudioManager.RINGER_MODE_VIBRATE else profile.ringerMode
+        val next = old.rules + (triggerId to Rule(ringer, media))
+        applyRules(old, next, if (triggerId in old.rules) "duplicate_enter" else "enter")
+        first
     }
 
-    /**
-     * Called on trigger EXIT.
-     * Returns TRUE if we restored the volume (meaning no triggers left).
-     */
+    /** Always remove the rule and its own overrides, regardless of current ringer mode. */
     suspend fun attemptRestore(triggerId: String): Boolean = mutex.withLock {
-        val triggers = getActiveTriggers().toMutableSet()
-        if (!triggers.contains(triggerId)) return false
-        
-        triggers.remove(triggerId)
-        setActiveTriggers(triggers)
-        Log.d("MuteMaster", "Removed trigger $triggerId. Active triggers: $triggers")
-
-        // If there are still active triggers, DO NOT restore volume
-        if (triggers.isNotEmpty()) return false
-
-        val currentRinger = audioManager.ringerMode
-        if (currentRinger == AudioManager.RINGER_MODE_NORMAL) {
-            return false // User manually unmuted, we did nothing
+        val old = loadState()
+        if (triggerId !in old.rules) {
+            MuteDiagnostics.record(context, "exit_unknown active=${old.rules.size}")
+            return@withLock false
         }
+        val next = old.rules - triggerId
+        applyRules(old, next, "exit")
+        next.isEmpty()
+    }
 
-        val original = prefs.getInt(KEY_ORIGINAL_RINGER, AudioManager.RINGER_MODE_NORMAL)
-        audioManager.ringerMode = original
+    /** Service broadcasts may be from the app itself; compare with its last actual write. */
+    suspend fun observeManualChange() = mutex.withLock {
+        val old = loadState()
+        if (old.rules.isNotEmpty()) applyRules(old, old.rules, "ringer_observed")
+    }
 
-        // Restore Media Volume if it was saved
-        if (prefs.contains(KEY_ORIGINAL_MEDIA_VOLUME)) {
-            val originalMedia = prefs.getInt(KEY_ORIGINAL_MEDIA_VOLUME, 0)
-            
-            try {
-                audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
-            } catch (e: Exception) {
-                Log.e("MuteMaster", "Failed adjustStreamVolume unmute: ${e.message}")
+    fun isAppMuted(): Boolean = loadState().rules.isNotEmpty()
+
+    private fun applyRules(old: State, next: Map<String, Rule>, reason: String) {
+        val prevRinger = old.rules.filterValues { it.ringer != null }.keys
+        val prevMedia = old.rules.filterValues { it.media != null }.keys
+        val ringerTargets = next.mapNotNull { (id, rule) -> rule.ringer?.let { id to it } }.toMap()
+        val mediaTargets = next.mapNotNull { (id, rule) -> rule.media?.let { id to it } }.toMap()
+        val ringerActual = audioManager.ringerMode
+        val mediaActual = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+        val ringerPlan = MuteSessionPolicy.plan(old.ringer, prevRinger, ringerTargets, ringerActual, true)
+        val mediaPlan = MuteSessionPolicy.plan(old.media, prevMedia, mediaTargets, mediaActual, false)
+
+        // Persist occupancy first. A failed Android write must not lose the ENTER/EXIT.
+        saveState(State(next, ringerPlan.state, old.media))
+        val ringer = applyChannel("ringer", old.ringer, ringerPlan, { audioManager.ringerMode }) {
+            audioManager.ringerMode = it
+        }
+        saveState(State(next, ringer, mediaPlan.state))
+        val media = applyChannel("media", old.media, mediaPlan,
+            { audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) }) {
+            // Set the stream value directly. Do not leave a separate ADJUST_MUTE latch behind.
+            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, it, 0)
+        }
+        saveState(State(next, ringer, media))
+        MuteDiagnostics.record(context,
+            "$reason active=${next.size} ringer=$ringerActual->${audioManager.ringerMode} " +
+                "media=$mediaActual->${audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)} " +
+                "ringerOverrides=${ringer.overridden.size} mediaOverrides=${media.overridden.size}")
+    }
+
+    private fun applyChannel(
+        channel: String,
+        old: MuteSessionPolicy.ChannelState,
+        plan: MuteSessionPolicy.Plan,
+        read: () -> Int,
+        write: (Int) -> Unit
+    ): MuteSessionPolicy.ChannelState {
+        val target = plan.target ?: return plan.state
+        return try {
+            write(target)
+            if (read() == target) plan.state else {
+                MuteDiagnostics.record(context, "$channel write_mismatch")
+                MuteSessionPolicy.ChannelState(old.original, old.applied, plan.state.overridden)
             }
-            
-            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, originalMedia, 0)
-            prefs.edit().remove(KEY_ORIGINAL_MEDIA_VOLUME).apply()
+        } catch (e: Exception) {
+            MuteDiagnostics.record(context, "$channel write_failed ${e.javaClass.simpleName}")
+            MuteSessionPolicy.ChannelState(old.original, old.applied, plan.state.overridden)
         }
-
-        return true // We restored it
     }
 
-    // --- UPDATED: Now Public for Service Access ---
-    fun isAppMuted(): Boolean = getActiveTriggers().isNotEmpty()
-
-    fun clearAllTriggers() {
-        setActiveTriggers(emptySet())
+    private fun loadState(): State {
+        val raw = prefs.getString("rules_v2", null)
+        if (raw == null) {
+            // Preserve legacy known active IDs and owned baselines conservatively on upgrade.
+            val ids = prefs.getStringSet("active_triggers", emptySet()).orEmpty().toSet()
+            if (ids.isEmpty()) return State(emptyMap(), MuteSessionPolicy.ChannelState.empty(), MuteSessionPolicy.ChannelState.empty())
+            val actualRinger = audioManager.ringerMode
+            val actualMedia = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+            val oldRinger = prefs.getInt("original_ringer_mode", actualRinger)
+            val oldMedia = prefs.getInt("original_media_volume", actualMedia)
+            val savedMedia = prefs.contains("original_media_volume")
+            val rules = ids.associateWith {
+                Rule(if (actualRinger == AudioManager.RINGER_MODE_NORMAL) AudioManager.RINGER_MODE_VIBRATE else actualRinger,
+                    if (savedMedia && actualMedia == 0) 0 else null)
+            }
+            return State(rules,
+                if (actualRinger == AudioManager.RINGER_MODE_NORMAL)
+                    MuteSessionPolicy.ChannelState(null, null, ids)
+                else MuteSessionPolicy.ChannelState(oldRinger, actualRinger, emptySet()),
+                if (savedMedia && actualMedia == 0)
+                    MuteSessionPolicy.ChannelState(oldMedia, actualMedia, emptySet())
+                else MuteSessionPolicy.ChannelState.empty())
+        }
+        return try {
+            val obj = JSONObject(raw)
+            val rules = obj.keys().asSequence().associateWith { id ->
+                val v = obj.getJSONObject(id)
+                Rule(nullableInt(v, "ringer"), nullableInt(v, "media"))
+            }
+            State(rules, loadChannel("ringer_v2"), loadChannel("media_v2"))
+        } catch (e: Exception) {
+            MuteDiagnostics.record(context, "state_decode_failed")
+            State(emptyMap(), MuteSessionPolicy.ChannelState.empty(), MuteSessionPolicy.ChannelState.empty())
+        }
     }
 
-    private fun getActiveTriggers(): Set<String> {
-        return prefs.getStringSet(KEY_ACTIVE_TRIGGERS, emptySet()) ?: emptySet()
+    private fun nullableInt(obj: JSONObject, key: String): Int? =
+        if (obj.isNull(key) || !obj.has(key)) null else obj.getInt(key)
+
+    private fun loadChannel(key: String): MuteSessionPolicy.ChannelState {
+        val raw = prefs.getString(key, null) ?: return MuteSessionPolicy.ChannelState.empty()
+        val obj = JSONObject(raw)
+        val arr = obj.optJSONArray("overridden") ?: JSONArray()
+        val ids = (0 until arr.length()).map { arr.getString(it) }.toSet()
+        return MuteSessionPolicy.ChannelState(nullableInt(obj, "original"), nullableInt(obj, "applied"), ids)
     }
 
-    private fun setActiveTriggers(triggers: Set<String>) {
-        prefs.edit().putStringSet(KEY_ACTIVE_TRIGGERS, triggers).apply()
+    private fun channelJson(state: MuteSessionPolicy.ChannelState) = JSONObject().apply {
+        put("original", state.original ?: JSONObject.NULL)
+        put("applied", state.applied ?: JSONObject.NULL)
+        put("overridden", JSONArray(state.overridden.toList()))
+    }.toString()
+
+    private fun saveState(state: State) {
+        val rules = JSONObject()
+        state.rules.forEach { (id, rule) ->
+            rules.put(id, JSONObject().apply {
+                put("ringer", rule.ringer ?: JSONObject.NULL)
+                put("media", rule.media ?: JSONObject.NULL)
+            })
+        }
+        prefs.edit()
+            .putString("rules_v2", rules.toString())
+            .putString("ringer_v2", channelJson(state.ringer))
+            .putString("media_v2", channelJson(state.media))
+            .putStringSet("active_triggers", state.rules.keys.toSet())
+            .commit()
     }
 }

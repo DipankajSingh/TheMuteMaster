@@ -6,7 +6,6 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.location.Location
 import android.media.AudioManager
 import android.os.Build
 import android.util.Log
@@ -15,6 +14,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import com.dipdev.themutemaster.data.local.GeofenceEntity
+import com.dipdev.themutemaster.utils.MuteDiagnostics
 import com.dipdev.themutemaster.receiver.GeofenceBroadcastReceiver
 import com.google.android.gms.location.Geofence
 import com.google.android.gms.location.GeofencingRequest
@@ -32,7 +32,6 @@ class GmsGeofenceManager @Inject constructor(
     private val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
     private val client = LocationServices.getGeofencingClient(context)
-    private val locationClient = LocationServices.getFusedLocationProviderClient(context)
 
     private val geofencePendingIntent: PendingIntent by lazy {
         val intent = Intent(context, GeofenceBroadcastReceiver::class.java)
@@ -50,6 +49,7 @@ class GmsGeofenceManager @Inject constructor(
      */
     override fun addGeofence(entity: GeofenceEntity): Boolean {
         if (!hasLocationPermission()) {
+            MuteDiagnostics.record(context, "geofence_registration_permission_missing")
             Log.e("GeofenceManager", "Cannot add geofence: Location permission missing.")
             return false
         }
@@ -71,8 +71,8 @@ class GmsGeofenceManager @Inject constructor(
 
             // SECURITY: The try-catch handles the case where perm is revoked *during* execution
             client.addGeofences(request, geofencePendingIntent).run {
-                addOnSuccessListener { Log.d("GeofenceManager", "Added Geofence: ${entity.id}") }
-                addOnFailureListener { Log.e("GeofenceManager", "Failed to add: ${it.message}") }
+                addOnSuccessListener { MuteDiagnostics.record(context, "geofence_registration_ok"); Log.d("GeofenceManager", "Added Geofence: ${entity.id}") }
+                addOnFailureListener { MuteDiagnostics.record(context, "geofence_registration_failed ${it.javaClass.simpleName}"); Log.e("GeofenceManager", "Failed to add: ${it.message}") }
             }
             return true
         } catch (e: SecurityException) {
@@ -94,14 +94,8 @@ class GmsGeofenceManager @Inject constructor(
         try {
             // 1. Remove from System (Stop tracking)
             client.removeGeofences(listOf(entity.id.toString())).addOnSuccessListener {
-                Log.d("GeofenceManager", "Removed Geofence: ${entity.id}")
-
-                // Only attempt to unmute if we have permission to check location
-                if (hasLocationPermission()) {
-                    checkIfUserIsInsideDeletedZone(entity)
-                } else {
-                    Log.w("GeofenceManager", "Geofence removed, but skipped location check (Permission missing).")
-                }
+                MuteDiagnostics.record(context, "geofence_removed")
+                safeUnmute(entity.id)
             }.addOnFailureListener {
                 Log.e("GeofenceManager", "Failed to remove: ${it.message}")
             }
@@ -110,43 +104,16 @@ class GmsGeofenceManager @Inject constructor(
         }
     }
 
-    private fun checkIfUserIsInsideDeletedZone(entity: GeofenceEntity) {
-        try {
-            locationClient.lastLocation.addOnSuccessListener { currentLocation ->
-                if (currentLocation != null) {
-                    val distance = FloatArray(1)
-                    Location.distanceBetween(
-                        currentLocation.latitude,
-                        currentLocation.longitude,
-                        entity.latitude,
-                        entity.longitude,
-                        distance
-                    )
-
-                    // distance[0] is in meters. If < radius, we are still inside.
-                    if (distance[0] <= entity.radius) {
-                        Log.d("GeofenceManager", "User was inside deleted zone. Unmuting.")
-                        safeUnmute(entity.id)
-                    }
-                } else {
-                    Log.w("GeofenceManager", "Last location was null. Cannot verify if user is inside zone.")
-                    // Optional Suggestion: You COULD force unmute here just to be safe.
-                    // safeUnmute(entity.id)
-                }
-            }.addOnFailureListener {
-                Log.e("GeofenceManager", "Failed to get last location: ${it.message}")
-            }
-        } catch (e: SecurityException) {
-            Log.e("GeofenceManager", "Location permission revoked during check.")
-        }
-    }
-
     private fun safeUnmute(entityId: Int) {
         CoroutineScope(Dispatchers.IO).launch {
-            val wasRestored = muteStateManager.attemptRestore("GEOFENCE_$entityId")
-            if (wasRestored) {
-                val intent = Intent(context, com.dipdev.themutemaster.service.MuteService::class.java)
-                context.stopService(intent)
+            try {
+                muteStateManager.attemptRestore("GEOFENCE_$entityId")
+                if (!muteStateManager.isAppMuted()) {
+                    val intent = Intent(context, com.dipdev.themutemaster.service.MuteService::class.java)
+                    context.stopService(intent)
+                }
+            } catch (e: Exception) {
+                MuteDiagnostics.record(context, "geofence_removed_cleanup_failed ${e.javaClass.simpleName}")
             }
         }
     }

@@ -7,6 +7,12 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo // <--- Added this import
 import android.media.AudioManager
+import com.dipdev.themutemaster.utils.MuteDiagnostics
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
@@ -28,16 +34,17 @@ class MuteService : Service() {
     private val channelId = NotificationConstants.CHANNEL_ID
     private val notificationId = NotificationConstants.NOTIFICATION_ID
 
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     private val volumeChangeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == AudioManager.RINGER_MODE_CHANGED_ACTION) {
-                val currentMode = audioManager.ringerMode
-
-                if (currentMode == AudioManager.RINGER_MODE_NORMAL) {
-                    Log.d("MuteService", "Manual Unmute Detected. Stopping service.")
-
-                    muteStateManager.clearAllTriggers()
-                    stopSelf()
+                serviceScope.launch {
+                    try {
+                        muteStateManager.observeManualChange()
+                    } catch (e: Exception) {
+                        MuteDiagnostics.record(this@MuteService, "ringer_observe_failed ${e.javaClass.simpleName}")
+                    }
                 }
             }
         }
@@ -55,6 +62,7 @@ class MuteService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (!muteStateManager.isAppMuted()) {
+            MuteDiagnostics.record(this, "service_no_active_rules")
             stopSelf()
             return START_NOT_STICKY
         }
@@ -76,14 +84,17 @@ class MuteService : Service() {
         } catch (e: Exception) {
             Log.e("MuteService", "Failed to start foreground service: ${e.message}")
             crashReporter.recordNonFatal(e, context = "MuteService.onStartCommand – startForeground failed")
-            // Even if foreground service fails, we are already muted, but we might get killed soon.
-            // We can't do much here except avoid crashing.
+            MuteDiagnostics.record(this, "service_foreground_failed ${e.javaClass.simpleName}")
+            stopSelf()
+            return START_NOT_STICKY
         }
 
+        MuteDiagnostics.record(this, "service_foreground_started")
         return START_STICKY
     }
 
     override fun onDestroy() {
+        serviceScope.cancel()
         super.onDestroy()
         try {
             unregisterReceiver(volumeChangeReceiver)
@@ -107,7 +118,7 @@ class MuteService : Service() {
         return NotificationCompat.Builder(this, channelId)
             .setSmallIcon(R.drawable.appicon)
             .setContentTitle("Auto-Muting Active")
-            .setContentText("You are in a silent zone.")
+            .setContentText("Quiet rules are active. Manual volume changes are respected.")
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOngoing(true)
             .build()

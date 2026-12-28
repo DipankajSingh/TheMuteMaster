@@ -9,6 +9,7 @@ import com.dipdev.themutemaster.data.local.ScheduleDao
 import com.dipdev.themutemaster.data.local.MuteStateManager
 import com.dipdev.themutemaster.utils.AlarmScheduler
 import com.dipdev.themutemaster.utils.CrashReporter
+import com.dipdev.themutemaster.utils.MuteDiagnostics
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -40,7 +41,6 @@ class ScheduleBroadcastReceiver : BroadcastReceiver() {
         val pendingResult = goAsync()
         val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
             crashReporter.recordNonFatal(throwable, context = "ScheduleBroadcastReceiver coroutine crash")
-            pendingResult.finish()
         }
         
         CoroutineScope(Dispatchers.IO + exceptionHandler).launch {
@@ -50,6 +50,8 @@ class ScheduleBroadcastReceiver : BroadcastReceiver() {
                 val schedule = scheduleDao.getScheduleById(scheduleId)
                 
                 if (schedule == null || !schedule.isEnabled) {
+                    muteStateManager.attemptRestore("SCHEDULE_$scheduleId")
+                    if (!muteStateManager.isAppMuted()) stopMuteService(context)
                     Log.d("ScheduleReceiver", "Schedule $scheduleId not found or disabled. Ignoring.")
                     return@launch
                 }
@@ -62,13 +64,15 @@ class ScheduleBroadcastReceiver : BroadcastReceiver() {
                         muteMedia = schedule.muteMedia,
                         customMediaVolumePercent = schedule.customMediaVolumePercent
                     )
-                    val wasMuted = muteStateManager.attemptMute(triggerId, profile)
-                    if (wasMuted) {
+                    MuteDiagnostics.record(context, "schedule_start")
+                    muteStateManager.attemptMute(triggerId, profile)
+                    if (muteStateManager.isAppMuted()) {
                         startMuteService(context, scheduleId)
                     }
                 } else {
-                    val wasRestored = muteStateManager.attemptRestore(triggerId)
-                    if (wasRestored) {
+                    MuteDiagnostics.record(context, "schedule_end")
+                    muteStateManager.attemptRestore(triggerId)
+                    if (!muteStateManager.isAppMuted()) {
                         stopMuteService(context)
                     }
                 }
@@ -93,6 +97,7 @@ class ScheduleBroadcastReceiver : BroadcastReceiver() {
                 context.startService(serviceIntent)
             }
         } catch (e: Exception) {
+            MuteDiagnostics.record(context, "service_start_failed ${e.javaClass.simpleName}")
             Log.e("ScheduleReceiver", "Failed to start MuteService: ${e.message}")
             crashReporter.recordNonFatal(e, context = "ScheduleBroadcastReceiver.startMuteService(scheduleId=$scheduleId)")
         }
