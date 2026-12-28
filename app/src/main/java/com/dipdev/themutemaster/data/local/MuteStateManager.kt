@@ -47,6 +47,9 @@ class MuteStateManager @Inject constructor(
         val old = loadState()
         if (triggerId !in old.rules) {
             MuteDiagnostics.record(context, "exit_unknown active=${old.rules.size}")
+            if (old.rules.isEmpty() && (old.ringer.applied != null || old.media.applied != null)) {
+                applyRules(old, old.rules, "retry_pending_restore")
+            }
             return@withLock false
         }
         val next = old.rules - triggerId
@@ -73,22 +76,29 @@ class MuteStateManager @Inject constructor(
         val mediaPlan = MuteSessionPolicy.plan(old.media, prevMedia, mediaTargets, mediaActual, false)
 
         // Persist occupancy first. A failed Android write must not lose the ENTER/EXIT.
-        saveState(State(next, ringerPlan.state, old.media))
+        if (!saveState(State(next, beforeWrite(old.ringer, ringerPlan), old.media))) return
         val ringer = applyChannel("ringer", old.ringer, ringerPlan, { audioManager.ringerMode }) {
             audioManager.ringerMode = it
         }
-        saveState(State(next, ringer, mediaPlan.state))
+        if (!saveState(State(next, ringer, beforeWrite(old.media, mediaPlan)))) return
         val media = applyChannel("media", old.media, mediaPlan,
             { audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) }) {
             // Set the stream value directly. Do not leave a separate ADJUST_MUTE latch behind.
             audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, it, 0)
         }
-        saveState(State(next, ringer, media))
+        if (!saveState(State(next, ringer, media))) return
         MuteDiagnostics.record(context,
             "$reason active=${next.size} ringer=$ringerActual->${audioManager.ringerMode} " +
                 "media=$mediaActual->${audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)} " +
                 "ringerOverrides=${ringer.overridden.size} mediaOverrides=${media.overridden.size}")
     }
+
+    // During a final restore retain the old ownership until the audio write is verified.
+    // Otherwise process death between persisting and restoring can strand muted audio.
+    private fun beforeWrite(old: MuteSessionPolicy.ChannelState, plan: MuteSessionPolicy.Plan) =
+        if (plan.target != null && plan.state.applied == null)
+            MuteSessionPolicy.ChannelState(old.original, old.applied, plan.state.overridden)
+        else plan.state
 
     private fun applyChannel(
         channel: String,
@@ -163,7 +173,7 @@ class MuteStateManager @Inject constructor(
         put("overridden", JSONArray(state.overridden.toList()))
     }.toString()
 
-    private fun saveState(state: State) {
+    private fun saveState(state: State): Boolean {
         val rules = JSONObject()
         state.rules.forEach { (id, rule) ->
             rules.put(id, JSONObject().apply {
@@ -171,11 +181,13 @@ class MuteStateManager @Inject constructor(
                 put("media", rule.media ?: JSONObject.NULL)
             })
         }
-        prefs.edit()
+        val saved = prefs.edit()
             .putString("rules_v2", rules.toString())
             .putString("ringer_v2", channelJson(state.ringer))
             .putString("media_v2", channelJson(state.media))
             .putStringSet("active_triggers", state.rules.keys.toSet())
             .commit()
+        if (!saved) MuteDiagnostics.record(context, "state_persist_failed")
+        return saved
     }
 }
