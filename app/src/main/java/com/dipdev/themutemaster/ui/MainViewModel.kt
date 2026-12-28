@@ -10,6 +10,7 @@ import com.dipdev.themutemaster.utils.CrashReporter
 import com.dipdev.themutemaster.data.GeofenceManager
 import com.dipdev.themutemaster.data.local.GeofenceDao
 import com.dipdev.themutemaster.utils.GeofenceRecovery
+import com.dipdev.themutemaster.utils.ScheduleReconciler
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -29,7 +30,8 @@ class MainViewModel @Inject constructor(
     private val crashReporter: CrashReporter,
     @ApplicationContext private val context: Context,
     private val geofenceDao: GeofenceDao,
-    private val geofenceManager: GeofenceManager
+    private val geofenceManager: GeofenceManager,
+    private val scheduleReconciler: ScheduleReconciler
 ) : ViewModel() {
 
         private val _isLoading = MutableStateFlow(true)
@@ -72,6 +74,7 @@ class MainViewModel @Inject constructor(
                     _isLoading.value = false
                     if (route == AppRoute.MAIN_APP_CONTAINER) {
                         withContext(Dispatchers.IO) {
+                            scheduleReconciler.reconcileAll()
                             GeofenceRecovery.refresh(context, geofenceDao, geofenceManager, "app_open")
                         }
                     }

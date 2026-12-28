@@ -24,6 +24,13 @@ Before any release, test both flavors and Android versions/devices (especially a
 4. Disable/delete an active region with no recent location or revoked background access. Verify no stale trigger after successful unregister, and delayed ENTER ignored.
 5. Kill process, reopen, reboot, revoke/re-grant permission, location services unavailable/recovered. Verify registration result traces and that refresh does not reset a live manual override. Long gaps/missing OS callbacks still need validation; no claim of guaranteed geofence delivery.
 6. Upgrade a disposable v1.8 install while muted and manually overridden; verify preferences/Room records, restoration, and future sessions. Test failure of an audio write and service launch without losing rules.
-7. Repeat overnight and weekday-only schedules. Existing schedule calculation and disabling an active schedule need separate review; this branch does not claim to solve every scheduler edge case.
+7. Repeat overnight and weekday-only schedules. The new schedule reconciliation and boundary policy need Android and physical-device validation; this branch does not claim to solve every scheduler edge case.
 
 Do not merge to master or publish based on standalone checks alone.
+
+## Follow-up: schedule lifecycle (Dec 28)
+- Derive each interval from the selected start weekday; overnight end carries to the following day. Use inclusive start, exclusive end; reject equal endpoints as an empty interval (new edits explain why).
+- Reconcile against actual time rather than a delayed callback's start/end flag. Re-evaluate after boot, app open, time/timezone changes and exact alarm permission grant, and after writing or deleting a schedule. Cancel stale alarms and release only the corresponding schedule rule. Existing location rules remain in control.
+- Wait until schedule database changes and reconciliation complete before navigating after save/delete. Show an error if the operation fails.
+- Twenty deterministic Java schedule-window checks (including weekday-only overnight, timezone/DST, delayed event, equal endpoints and invalid days) and the fourteen existing mute-session checks passed in the cloud. The Java runtime compiler used source/target 17; the full Android build remains **unverified**. The cloud environment lacks the Android SDK and Gradle 9.6.0 download failed with Network is unreachable. No device test was attempted.
+- Remaining release gates: full GMS/HMS Android build, Android unit and instrumentation coverage, missed native geofence transition reconciliation, physical-device validation, and remaining review findings.

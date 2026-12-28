@@ -65,6 +65,12 @@ class MuteStateManager @Inject constructor(
 
     fun isAppMuted(): Boolean = loadState().rules.isNotEmpty()
 
+    suspend fun activeScheduleIds(): Set<Int> = mutex.withLock {
+        loadState().rules.keys.mapNotNull { id ->
+            if (id.startsWith("SCHEDULE_")) id.removePrefix("SCHEDULE_").toIntOrNull() else null
+        }.toSet()
+    }
+
     private fun applyRules(old: State, next: Map<String, Rule>, reason: String) {
         val prevRinger = old.rules.filterValues { it.ringer != null }.keys
         val prevMedia = old.rules.filterValues { it.media != null }.keys

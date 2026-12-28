@@ -9,7 +9,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.dipdev.themutemaster.data.local.ScheduleDao
 import com.dipdev.themutemaster.data.local.ScheduleEntity
-import com.dipdev.themutemaster.utils.AlarmScheduler
+import com.dipdev.themutemaster.utils.ScheduleReconciler
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -17,7 +17,7 @@ import javax.inject.Inject
 @HiltViewModel
 class AddScheduleViewModel @Inject constructor(
     private val scheduleDao: ScheduleDao,
-    private val alarmScheduler: AlarmScheduler,
+    private val scheduleReconciler: ScheduleReconciler,
     savedStateHandle: SavedStateHandle
 ) : ViewModel() {
 
@@ -63,8 +63,23 @@ class AddScheduleViewModel @Inject constructor(
         activeDays = updated
     }
 
-    fun saveChanges(): Boolean {
-        if (activeDays.isEmpty()) return false // At least one day required
+    var saving by mutableStateOf(false)
+        private set
+
+    fun saveChanges(onComplete: () -> Unit, onError: (String) -> Unit) {
+        if (saving) return
+        if (activeDays.isEmpty()) {
+            onError("Select at least one day.")
+            return
+        }
+        if (startTimeMins == endTimeMins) {
+            onError("Choose different start and end times.")
+            return
+        }
+        if (isEditing && existingSchedule == null) {
+            onError("Wait for the schedule to load.")
+            return
+        }
         val daysStr = activeDays.sorted().joinToString(",")
         val schedule = ScheduleEntity(
             id = existingSchedule?.id ?: 0,
@@ -78,29 +93,42 @@ class AddScheduleViewModel @Inject constructor(
             customMediaVolumePercent = customMediaVolumePercent
         )
 
+        saving = true
         viewModelScope.launch {
-            if (schedule.id == 0) {
-                val newId = scheduleDao.insertSchedule(schedule)
-                if (schedule.isEnabled) {
-                    alarmScheduler.schedule(schedule.copy(id = newId.toInt()))
+            try {
+                val id = if (schedule.id == 0) scheduleDao.insertSchedule(schedule).toInt()
+                else {
+                    check(scheduleDao.updateSchedule(schedule) == 1)
+                    schedule.id
                 }
-            } else {
-                scheduleDao.updateSchedule(schedule)
-                if (schedule.isEnabled) {
-                    alarmScheduler.schedule(schedule)
-                } else {
-                    alarmScheduler.cancel(schedule)
-                }
+                existingSchedule = schedule.copy(id = id)
+                scheduleReconciler.reconcile(id)
+                onComplete()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                onError("Could not save schedule. Please try again.")
+            } finally {
+                saving = false
             }
         }
-        return true
     }
 
-    fun deleteSchedule() {
-        existingSchedule?.let {
-            viewModelScope.launch {
-                alarmScheduler.cancel(it)
-                scheduleDao.deleteSchedule(it)
+    fun deleteSchedule(onComplete: () -> Unit, onError: (String) -> Unit) {
+        if (saving) return
+        val row = existingSchedule ?: return
+        saving = true
+        viewModelScope.launch {
+            try {
+                scheduleDao.deleteSchedule(row)
+                scheduleReconciler.reconcile(row.id)
+                onComplete()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                onError("Could not delete schedule. Please try again.")
+            } finally {
+                saving = false
             }
         }
     }
