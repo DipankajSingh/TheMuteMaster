@@ -13,6 +13,8 @@ import androidx.core.app.NotificationCompat
 import com.dipdev.themutemaster.R
 import com.dipdev.themutemaster.data.local.MuteStateManager
 import com.dipdev.themutemaster.utils.CrashReporter
+import com.dipdev.themutemaster.utils.MuteDiagnostics
+import com.dipdev.themutemaster.data.local.GeofenceDao
 import com.dipdev.themutemaster.utils.NotificationConstants
 import com.dipdev.themutemaster.utils.hasNotificationPermission
 import com.huawei.hms.location.Geofence
@@ -25,12 +27,17 @@ class GeofenceBroadcastReceiver : BroadcastReceiver() {
 
     @Inject lateinit var muteStateManager: MuteStateManager
     @Inject lateinit var crashReporter: CrashReporter
+    @Inject lateinit var geofenceDao: GeofenceDao
 
     override fun onReceive(context: Context, intent: Intent) {
-        val geofenceData = GeofenceData.getDataFromIntent(intent) ?: return
+        val geofenceData = GeofenceData.getDataFromIntent(intent) ?: run {
+            MuteDiagnostics.record(context, "geofence_callback_invalid")
+            return
+        }
         if (geofenceData.isFailure) {
             val errorCode = geofenceData.errorCode
             Log.e("GeofenceReceiver", "Error Code: $errorCode")
+            MuteDiagnostics.record(context, "geofence_error code=$errorCode")
             crashReporter.log("GeofenceEvent error received")
             crashReporter.setKey("geofence_error_code", errorCode)
             crashReporter.recordNonFatal(
@@ -40,10 +47,10 @@ class GeofenceBroadcastReceiver : BroadcastReceiver() {
             return
         }
 
+        MuteDiagnostics.record(context, "geofence_callback")
         val pendingResult = goAsync()
         val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
             crashReporter.recordNonFatal(throwable, context = "GeofenceBroadcastReceiver coroutine crash")
-            pendingResult.finish()
         }
         kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO + exceptionHandler).launch {
             crashReporter.log("GeofenceBroadcastReceiver: conversion=${geofenceData.conversion}, geofences=${geofenceData.convertingGeofenceList?.map { it.uniqueId }}")        
@@ -51,18 +58,22 @@ class GeofenceBroadcastReceiver : BroadcastReceiver() {
                 when (geofenceData.conversion) {
                     Geofence.ENTER_GEOFENCE_CONVERSION -> {
                         geofenceData.convertingGeofenceList?.forEach { geofence ->
-                            val wasMuted = muteStateManager.attemptMute("GEOFENCE_${geofence.uniqueId}")
-                            if (wasMuted) {
-                                startMuteService(context)
+                            val id = geofence.uniqueId.toIntOrNull()
+                            val enabled = id?.let { geofenceDao.getGeofenceById(it)?.isEnabled } == true
+                            if (enabled) {
+                                MuteDiagnostics.record(context, "geofence_enter")
+                                muteStateManager.attemptMute("GEOFENCE_${geofence.uniqueId}")
+                                if (muteStateManager.isAppMuted()) startMuteService(context)
                             } else {
-                                Log.d("GeofenceReceiver", "Entered zone ${geofence.uniqueId}, but phone was already silent or we are already muting it.")
+                                MuteDiagnostics.record(context, "geofence_enter_ignored_disabled")
                             }
                         }
                     }
                     Geofence.EXIT_GEOFENCE_CONVERSION -> {
                         geofenceData.convertingGeofenceList?.forEach { geofence ->
-                            val wasRestored = muteStateManager.attemptRestore("GEOFENCE_${geofence.uniqueId}")
-                            if (wasRestored) {
+                            MuteDiagnostics.record(context, "geofence_exit")
+                            muteStateManager.attemptRestore("GEOFENCE_${geofence.uniqueId}")
+                            if (!muteStateManager.isAppMuted()) {
                                 stopMuteService(context)
                             }
                         }
@@ -94,6 +105,7 @@ class GeofenceBroadcastReceiver : BroadcastReceiver() {
                 context.startService(intent)
             }
         } catch (e: Exception) {
+            MuteDiagnostics.record(context, "service_start_failed ${e.javaClass.simpleName}")
             Log.e("GeofenceReceiver", "Failed to start MuteService: ${e.message}")
             crashReporter.recordNonFatal(e, context = "GeofenceBroadcastReceiver.startMuteService")
         }

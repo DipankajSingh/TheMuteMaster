@@ -5,8 +5,7 @@ import android.content.Context
 import android.content.Intent
 import com.dipdev.themutemaster.data.GeofenceManager
 import com.dipdev.themutemaster.data.local.GeofenceDao
-import com.dipdev.themutemaster.data.local.ScheduleDao
-import com.dipdev.themutemaster.utils.AlarmScheduler
+import com.dipdev.themutemaster.utils.ScheduleReconciler
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -26,36 +25,31 @@ class BootDeviceReceiver : BroadcastReceiver() {
     lateinit var dao: GeofenceDao
 
     @Inject
-    lateinit var scheduleDao: ScheduleDao
-
-    @Inject
-    lateinit var alarmScheduler: AlarmScheduler
+    lateinit var scheduleReconciler: ScheduleReconciler
 
     @Inject
     lateinit var crashReporter: CrashReporter
 
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
+        if (intent.action in setOf(Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_TIME_CHANGED, Intent.ACTION_TIMEZONE_CHANGED, android.app.AlarmManager.ACTION_SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED)) {
             val pendingResult = goAsync()
             val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
                 Log.e("BootDeviceReceiver", "Coroutine exception", throwable)
                 crashReporter.recordNonFatal(throwable, context = "BootDeviceReceiver coroutine crash")
-                pendingResult.finish()
             }
             // We need a Coroutine to read from the DB
             CoroutineScope(Dispatchers.IO + exceptionHandler).launch {
                 try {
                     // Re-register all active geofences
-                    val activeGeofences = dao.getAllEnabledGeofencesOneShot()
-                    activeGeofences.forEach { geofence ->
-                        geofenceManager.addGeofence(geofence)
+                    if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
+                        val activeGeofences = dao.getAllEnabledGeofencesOneShot()
+                        activeGeofences.forEach { geofence ->
+                            geofenceManager.addGeofence(geofence)
+                        }
                     }
 
                     // Re-schedule all enabled time schedules (alarms are wiped on reboot)
-                    val enabledSchedules = scheduleDao.getEnabledSchedules()
-                    enabledSchedules.forEach { schedule ->
-                        alarmScheduler.schedule(schedule)
-                    }
+                    scheduleReconciler.reconcileAll()
                 } catch (e: Exception) {
                     Log.e("BootDeviceReceiver", "Error on boot processing", e)
                     crashReporter.recordNonFatal(e, context = "BootDeviceReceiver internal error")

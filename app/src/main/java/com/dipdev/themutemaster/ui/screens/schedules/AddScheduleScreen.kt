@@ -87,8 +87,8 @@ fun AddScheduleScreen(
                         context.startActivity(intent)
                     }
                 }
-                if (viewModel.saveChanges()) {
-                    onSave()
+                viewModel.saveChanges(onSave) { message ->
+                    android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_SHORT).show()
                 }
             }
         )
@@ -292,8 +292,9 @@ fun AddScheduleScreen(
             // --- SECTION 4: DANGER ZONE ---
             OutlinedButton(
                 onClick = {
-                    viewModel.deleteSchedule()
-                    onDelete()
+                    viewModel.deleteSchedule(onDelete) { message ->
+                        android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_SHORT).show()
+                    }
                 },
                 modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.outlinedButtonColors(

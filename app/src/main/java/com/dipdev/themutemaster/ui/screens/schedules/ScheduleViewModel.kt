@@ -4,7 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.dipdev.themutemaster.data.local.ScheduleDao
 import com.dipdev.themutemaster.data.local.ScheduleEntity
-import com.dipdev.themutemaster.utils.AlarmScheduler
+import com.dipdev.themutemaster.utils.ScheduleReconciler
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -15,7 +15,7 @@ import javax.inject.Inject
 @HiltViewModel
 class ScheduleViewModel @Inject constructor(
     private val scheduleDao: ScheduleDao,
-    private val alarmScheduler: AlarmScheduler
+    private val scheduleReconciler: ScheduleReconciler
 ) : ViewModel() {
 
     val schedules: StateFlow<List<ScheduleEntity>> = scheduleDao.getAllSchedules()
@@ -30,18 +30,14 @@ class ScheduleViewModel @Inject constructor(
             val updated = schedule.copy(isEnabled = isEnabled)
             scheduleDao.updateSchedule(updated)
             
-            if (isEnabled) {
-                alarmScheduler.schedule(updated)
-            } else {
-                alarmScheduler.cancel(updated)
-            }
+            scheduleReconciler.reconcile(updated.id)
         }
     }
 
     fun deleteSchedule(schedule: ScheduleEntity) {
         viewModelScope.launch {
-            alarmScheduler.cancel(schedule)
             scheduleDao.deleteSchedule(schedule)
+            scheduleReconciler.reconcile(schedule.id)
         }
     }
 }

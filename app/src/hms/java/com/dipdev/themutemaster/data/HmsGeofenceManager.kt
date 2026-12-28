@@ -6,7 +6,6 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.location.Location
 import android.media.AudioManager
 import android.os.Build
 import android.util.Log
@@ -15,6 +14,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import com.dipdev.themutemaster.data.local.GeofenceEntity
+import com.dipdev.themutemaster.utils.MuteDiagnostics
 import com.dipdev.themutemaster.receiver.GeofenceBroadcastReceiver
 import com.huawei.hms.location.Geofence
 import com.huawei.hms.location.GeofenceRequest
@@ -33,7 +33,6 @@ class HmsGeofenceManager @Inject constructor(
     private val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
     private val client = LocationServices.getGeofenceService(context)
-    private val locationClient = LocationServices.getFusedLocationProviderClient(context)
 
     private val geofencePendingIntent: PendingIntent by lazy {
         val intent = Intent(context, GeofenceBroadcastReceiver::class.java)
@@ -47,6 +46,7 @@ class HmsGeofenceManager @Inject constructor(
 
     override fun addGeofence(entity: GeofenceEntity): Boolean {
         if (!hasLocationPermission()) {
+            MuteDiagnostics.record(context, "geofence_registration_permission_missing")
             Log.e("HmsGeofenceManager", "Cannot add geofence: Location permission missing.")
             return false
         }
@@ -67,8 +67,8 @@ class HmsGeofenceManager @Inject constructor(
                 .build()
 
             client.createGeofenceList(request, geofencePendingIntent).run {
-                addOnSuccessListener { Log.d("HmsGeofenceManager", "Added Geofence: ${entity.id}") }
-                addOnFailureListener { Log.e("HmsGeofenceManager", "Failed to add: ${it.message}") }
+                addOnSuccessListener { MuteDiagnostics.record(context, "geofence_registration_ok"); Log.d("HmsGeofenceManager", "Added Geofence: ${entity.id}") }
+                addOnFailureListener { MuteDiagnostics.record(context, "geofence_registration_failed ${it.javaClass.simpleName}"); Log.e("HmsGeofenceManager", "Failed to add: ${it.message}") }
             }
             return true
         } catch (e: SecurityException) {
@@ -83,13 +83,8 @@ class HmsGeofenceManager @Inject constructor(
     override fun removeGeofence(entity: GeofenceEntity) {
         try {
             client.deleteGeofenceList(listOf(entity.id.toString())).addOnSuccessListener {
-                Log.d("HmsGeofenceManager", "Removed Geofence: ${entity.id}")
-
-                if (hasLocationPermission()) {
-                    checkIfUserIsInsideDeletedZone(entity)
-                } else {
-                    Log.w("HmsGeofenceManager", "Geofence removed, but skipped location check (Permission missing).")
-                }
+                MuteDiagnostics.record(context, "geofence_removed")
+                safeUnmute(entity.id)
             }.addOnFailureListener {
                 Log.e("HmsGeofenceManager", "Failed to remove: ${it.message}")
             }
@@ -98,38 +93,16 @@ class HmsGeofenceManager @Inject constructor(
         }
     }
 
-    private fun checkIfUserIsInsideDeletedZone(entity: GeofenceEntity) {
-        try {
-            locationClient.lastLocation.addOnSuccessListener { currentLocation ->
-                if (currentLocation != null) {
-                    val distance = FloatArray(1)
-                    Location.distanceBetween(
-                        currentLocation.latitude,
-                        currentLocation.longitude,
-                        entity.latitude,
-                        entity.longitude,
-                        distance
-                    )
-
-                    if (distance[0] <= entity.radius) {
-                        Log.d("HmsGeofenceManager", "User was inside deleted zone. Unmuting.")
-                        safeUnmute(entity.id)
-                    }
-                }
-            }.addOnFailureListener {
-                Log.e("HmsGeofenceManager", "Failed to get last location: ${it.message}")
-            }
-        } catch (e: SecurityException) {
-            Log.e("HmsGeofenceManager", "Location permission revoked during check.")
-        }
-    }
-
     private fun safeUnmute(entityId: Int) {
         CoroutineScope(Dispatchers.IO).launch {
-            val wasRestored = muteStateManager.attemptRestore("GEOFENCE_$entityId")
-            if (wasRestored) {
-                val intent = Intent(context, com.dipdev.themutemaster.service.MuteService::class.java)
-                context.stopService(intent)
+            try {
+                muteStateManager.attemptRestore("GEOFENCE_$entityId")
+                if (!muteStateManager.isAppMuted()) {
+                    val intent = Intent(context, com.dipdev.themutemaster.service.MuteService::class.java)
+                    context.stopService(intent)
+                }
+            } catch (e: Exception) {
+                MuteDiagnostics.record(context, "geofence_removed_cleanup_failed ${e.javaClass.simpleName}")
             }
         }
     }
