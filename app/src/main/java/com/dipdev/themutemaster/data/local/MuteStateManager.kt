@@ -87,10 +87,8 @@ class MuteStateManager @Inject constructor(
             audioManager.ringerMode = it
         }
         if (!saveState(State(next, ringer, beforeWrite(old.media, mediaPlan)))) return
-        val media = applyChannel("media", old.media, mediaPlan,
-            { audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) }) {
-            // Set the stream value directly. Do not leave a separate ADJUST_MUTE latch behind.
-            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, it, 0)
+        val media = applyMediaChannel(old.media, mediaPlan, mediaActual, mediaTargets.keys) { progress ->
+            saveState(State(next, ringer, progress))
         }
         if (!saveState(State(next, ringer, media))) return
         MuteDiagnostics.record(context,
@@ -123,6 +121,69 @@ class MuteStateManager @Inject constructor(
         } catch (e: Exception) {
             MuteDiagnostics.record(context, "$channel write_failed ${e.javaClass.simpleName}")
             MuteSessionPolicy.ChannelState(old.original, old.applied, plan.state.overridden)
+        }
+    }
+
+    /**
+     * Some OEM builds accept a relative volume adjustment but silently ignore a direct
+     * stream index write when the app isn't playing media. Try the standard absolute
+     * API first; only if it returns normally without effect, use bounded single steps.
+     * Stop on denied writes, unchanged steps, or an unexpected volume change.
+     */
+    private fun applyMediaChannel(
+        old: MuteSessionPolicy.ChannelState,
+        plan: MuteSessionPolicy.Plan,
+        initial: Int,
+        activeIds: Set<String>,
+        checkpoint: (MuteSessionPolicy.ChannelState) -> Boolean
+    ): MuteSessionPolicy.ChannelState {
+        val target = plan.target ?: return plan.state
+        val stream = AudioManager.STREAM_MUSIC
+        val read = { audioManager.getStreamVolume(stream) }
+        val original = plan.state.original ?: old.original
+        var confirmed = MuteSessionPolicy.ChannelState(old.original, old.applied, plan.state.overridden)
+
+        fun relinquish(): MuteSessionPolicy.ChannelState {
+            MuteDiagnostics.record(context, "media_write_interrupted")
+            return MuteSessionPolicy.ChannelState(null, null, plan.state.overridden + activeIds)
+        }
+
+        return try {
+            if (read() != initial) return relinquish()
+            audioManager.setStreamVolume(stream, target, 0)
+            var current = read()
+            if (current == target) return plan.state
+            if (current != initial) return relinquish()
+
+            // Public relative API; never start silent playback or toggle a mute latch.
+            MuteDiagnostics.record(context, "media_absolute_ignored_try_steps")
+            val max = audioManager.getStreamMaxVolume(stream)
+            if (target !in 0..max || current !in 0..max || original == null) return confirmed
+            repeat(minOf(kotlin.math.abs(target - current), 32)) {
+                if (read() != current) return relinquish()
+                val direction = if (target > current) 1 else -1
+                val expected = current + direction
+                val pending = MuteSessionPolicy.ChannelState(original, expected, plan.state.overridden)
+                // Keep the expected partial ownership durable before each write.
+                if (!checkpoint(pending)) return confirmed
+                audioManager.adjustStreamVolume(stream,
+                    if (direction > 0) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER, 0)
+                val actual = read()
+                if (actual == current) {
+                    MuteDiagnostics.record(context, "media_step_ignored")
+                    return confirmed
+                }
+                if (actual != expected) return relinquish()
+                current = actual
+                confirmed = pending
+                if (current == target) return plan.state
+            }
+            MuteDiagnostics.record(context, "media_partial_write")
+            confirmed
+        } catch (e: Exception) {
+            // Do not retry an explicit permission error through another API.
+            MuteDiagnostics.record(context, "media_write_failed ${e.javaClass.simpleName}")
+            confirmed
         }
     }
 
