@@ -34,6 +34,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -55,7 +56,8 @@ fun SchedulesScreen(
     modifier: Modifier = Modifier,
     viewModel: ScheduleViewModel = hiltViewModel(),
     onNavigateToEdit: (String?) -> Unit,
-    criticalError: Boolean
+    criticalError: Boolean,
+    onWorkdayPreview: () -> Unit = {}
 ) {
     val schedules by viewModel.schedules.collectAsState()
 
@@ -97,6 +99,10 @@ fun SchedulesScreen(
                     titleContentColor = MaterialTheme.colorScheme.onBackground,
                 )
             )
+
+            TextButton(onClick = onWorkdayPreview, modifier = Modifier.padding(horizontal = 16.dp)) {
+                Text("Preview a work roster (beta)")
+            }
 
             if (schedules.isEmpty()) {
                 EmptyScheduleState()

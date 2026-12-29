@@ -16,8 +16,8 @@ android {
         applicationId = "com.dipdev.themutemaster"
         minSdk = 24
         targetSdk = 37
-        versionCode = 8
-        versionName = "1.8"
+        versionCode = 10
+        versionName = "2.0-beta01"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

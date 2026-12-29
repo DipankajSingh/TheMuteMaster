@@ -149,6 +149,14 @@ fun MainScreenNavHost(
                         onNavigateToEdit = { id ->
                             navController.navigate(Screen.ManageSchedule.createRoute(id))
                         },
+                        criticalError = criticalError != null,
+                        onWorkdayPreview = { navController.navigate(Screen.WorkdayPreview.route) }
+                    )
+                }
+
+                composable(Screen.WorkdayPreview.route) {
+                    com.dipdev.themutemaster.ui.screens.workday.RosterPreviewScreen(
+                        onBack = { navController.popBackStack() },
                         criticalError = criticalError != null
                     )
                 }
